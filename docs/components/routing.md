@@ -40,7 +40,8 @@ and prevents traffic from reaching a rank outside the group.
 
 The controller does not call the EPP. It computes the ports from the journal and the engine's observation, and
 calls the workload after a poll that saves the record, when a Pod's ports differ from the annotation `Discover`
-reported. See [controller: every poll](controller.md#every-poll).
+reported. See [controller: every poll](controller.md#every-poll). The ports of members a reconfig removed close
+before the save that excludes them, so the annotation shows the removal even if the journal is lost.
 
 ## When it runs
 

@@ -7,6 +7,7 @@ package vllm
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"slices"
@@ -109,6 +110,8 @@ type memoryJournal struct {
 	mu      sync.Mutex
 	data    []byte
 	version int
+	// lostAt deletes the record right after the first save that holds this text.
+	lostAt string
 }
 
 //nolint:gocritic // The contract returns the record, its version and an error.
@@ -129,7 +132,11 @@ func (store *memoryJournal) Save(_ context.Context, data []byte, version string)
 	}
 	store.version++
 	store.data = slices.Clone(data)
-	return strconv.Itoa(store.version), nil
+	version = strconv.Itoa(store.version)
+	if store.lostAt != "" && strings.Contains(string(data), store.lostAt) {
+		store.data, store.version, store.lostAt = nil, 0, ""
+	}
+	return version, nil
 }
 
 func (store *memoryJournal) record(t *testing.T) enginefault.Record {
@@ -167,7 +174,15 @@ func (wl *lwsToday) ResetAll(context.Context, []workload.PodRef) error {
 
 func (*lwsToday) Release(context.Context, []workload.PodRef) error { return workload.ErrUnsupported }
 
-func (*lwsToday) SetActivePorts(context.Context, workload.PodRef, []int) error { return nil }
+// SetActivePorts keeps the list where Discover reports it, as the Pod annotation does.
+func (wl *lwsToday) SetActivePorts(_ context.Context, ref workload.PodRef, ports []int) error {
+	for index := range wl.pods {
+		if wl.pods[index].UID == ref.UID {
+			wl.pods[index].ActivePorts, wl.pods[index].ActivePortsSet = slices.Clone(ports), true
+		}
+	}
+	return nil
+}
 
 type flow struct {
 	t     *testing.T
@@ -195,19 +210,33 @@ func newFlowLayout(t *testing.T, pods, perPod int) *flow {
 
 func newFlowLayoutWith(t *testing.T, pods, perPod int, applyTimeout time.Duration) *flow {
 	t.Helper()
-	test := newFleet(t, pods, perPod)
-	run := &flow{t: t, fleet: test, sim: newCluster(test), wl: &lwsToday{pods: test.pods}, store: &memoryJournal{}}
-	config := enginefault.Defaults()
-	config.PollInterval, config.DiagnosisTimeout, config.ApplyTimeout = time.Millisecond, time.Second, applyTimeout
-	fsm, err := enginefault.New(t.Context(), run.wl, test.eng, run.store, telemetry.New(logr.Discard(), time.Minute), config)
-	if err != nil {
-		t.Fatal(err)
-	}
-	run.fsm = fsm
+	run := newStoppedFlow(t, pods, perPod)
+	run.start(applyTimeout)
 	run.until("serving with four ranks", func(record enginefault.Record) bool {
 		return record.Phase == enginefault.Serving && len(record.Members) == 4
 	})
 	return run
+}
+
+func newStoppedFlow(t *testing.T, pods, perPod int) *flow {
+	t.Helper()
+	test := newFleet(t, pods, perPod)
+	for index := range test.pods {
+		test.pods[index].ActivePortsSet = true // The Pod template sets an empty llm-d.ai/active-ports.
+	}
+	return &flow{t: t, fleet: test, sim: newCluster(test), wl: &lwsToday{pods: test.pods}, store: &memoryJournal{}}
+}
+
+// start runs a new leader on the journal as it is.
+func (run *flow) start(applyTimeout time.Duration) {
+	config := enginefault.Defaults()
+	config.PollInterval, config.DiagnosisTimeout, config.ApplyTimeout = time.Millisecond, time.Second, applyTimeout
+	fsm, err := enginefault.New(run.t.Context(), run.wl, run.fleet.eng, run.store,
+		telemetry.New(logr.Discard(), time.Minute), config)
+	if err != nil {
+		run.t.Fatal(err)
+	}
+	run.fsm = fsm
 }
 
 func (run *flow) until(what string, done func(enginefault.Record) bool) enginefault.Record {
@@ -224,6 +253,18 @@ func (run *flow) until(what string, done func(enginefault.Record) bool) enginefa
 	}
 	run.t.Fatalf("never %s: %+v, applies %v", what, run.store.record(run.t), run.sim.applies)
 	return enginefault.Record{}
+}
+
+// untilLost steps the leader until a save finds the journal deleted.
+func (run *flow) untilLost() {
+	run.t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for !errors.Is(run.fsm.Step(run.t.Context()), journal.ErrConflict) {
+		if time.Now().After(deadline) {
+			run.t.Fatalf("never lost the journal, applies %v", run.sim.applies)
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
 }
 
 func (run *flow) fault(dead ...int) {
@@ -446,5 +487,92 @@ func TestFlowFaultAfterTheReconfigResetsAtOnce(t *testing.T) {
 	run.until("reset", func(record enginefault.Record) bool { return record.Phase == enginefault.Starting })
 	if run.wl.resetAll == 0 || time.Since(started) > 5*time.Second {
 		t.Fatalf("group resets %d after %v", run.wl.resetAll, time.Since(started))
+	}
+}
+
+// TestFlowJournalLostAfterShrink deletes the journal after a rank was removed. The survivors never report the
+// removed rank again, so the new leader must not admit it: it serves on, with no reconfig and no reset. When a
+// survivor cannot be read on the leader's first poll, that poll admits no one and closes every port first.
+// When the journal is lost during the shrink, the leader finds out at its next save and starts over.
+func TestFlowJournalLostAfterShrink(t *testing.T) {
+	t.Parallel()
+	for _, tt := range []struct {
+		name         string
+		pods, perPod int
+		dead         engine.MemberID
+		state        enginefault.MemberState
+		unread       bool
+		lostAt       string
+	}{
+		{name: "four Pods of one rank", pods: 4, perPod: 1, dead: "dp3@id3", state: enginefault.Rejected},
+		{name: "one Pod of four ranks", pods: 1, perPod: 4, dead: "dp3@id0", state: enginefault.Excluded},
+		{name: "four Pods, first poll waits", pods: 4, perPod: 1, dead: "dp3@id3", state: enginefault.Rejected, unread: true},
+		{name: "one Pod, first poll waits", pods: 1, perPod: 4, dead: "dp3@id0", state: enginefault.Excluded, unread: true},
+		{name: "lost during the reconfig", pods: 1, perPod: 4, dead: "dp3@id0", state: enginefault.Excluded, lostAt: `"acceptances":`},
+		{name: "lost after the exclusion", pods: 1, perPod: 4, dead: "dp3@id0", state: enginefault.Excluded, lostAt: `"excluded"`},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			run := newFlowLayout(t, tt.pods, tt.perPod)
+			run.fault(3)
+			out := func(record enginefault.Record) bool { return served(&record) && record.Members[tt.dead] == tt.state }
+			if tt.lostAt == "" {
+				run.until("shrunk", out)
+				run.store = &memoryJournal{}
+			} else {
+				run.store.lostAt = tt.lostAt
+				run.untilLost()
+			}
+			applies := len(run.sim.applies)
+
+			run.fleet.ranks[0].down = tt.unread
+			run.start(time.Second)
+			if tt.unread {
+				if err := run.fsm.Step(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				run.fleet.ranks[0].down = false
+			}
+			run.until("serving without the removed rank", out)
+			deadline := time.Now().Add(2 * time.Second)
+			record := run.until("past the diagnosis deadline", func(enginefault.Record) bool { return time.Now().After(deadline) })
+			if run.wl.resetAll != 0 || len(run.sim.applies) != applies || !out(record) {
+				t.Fatalf("group resets %d, applies %v, record %+v", run.wl.resetAll, run.sim.applies, record)
+			}
+		})
+	}
+}
+
+// TestFlowRankDiesAsLeaderStarts kills a rank just before a leader starts with no journal, before the survivors
+// notice. The rank is admitted, and once the survivors fault it is removed in place.
+func TestFlowRankDiesAsLeaderStarts(t *testing.T) {
+	t.Parallel()
+	for _, tt := range []struct {
+		name string
+		lost bool
+	}{
+		{name: "first run"},
+		{name: "journal lost", lost: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			var run *flow
+			if tt.lost {
+				run = newFlow(t)
+				run.store = &memoryJournal{}
+			} else {
+				run = newStoppedFlow(t, 4, 1)
+			}
+			run.fleet.ranks[3].set("dead", nil)
+			run.start(time.Second)
+			run.until("serving", func(record enginefault.Record) bool { return record.Phase == enginefault.Serving })
+			for _, fake := range run.fleet.ranks[:3] {
+				fake.unhealthy()
+			}
+			run.until("shrunk in place", kept("dp3@id3"))
+			if run.wl.resetAll != 0 || len(run.sim.applies) != 3 || !strings.Contains(run.sim.applies[0], ":scale_down:") {
+				t.Fatalf("group resets %d, applies %v", run.wl.resetAll, run.sim.applies)
+			}
+		})
 	}
 }

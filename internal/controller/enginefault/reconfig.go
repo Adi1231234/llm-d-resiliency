@@ -20,6 +20,8 @@ func (fsm *controller) watch(ctx context.Context, next *Record, current *view, n
 		for _, id := range reconfig.Remove {
 			next.Members[id] = Excluded
 		}
+		// The removed ports close before the save, so the annotations show the removal if the journal is lost.
+		fsm.called(fsm.syncActivePorts(ctx, next))
 		for _, id := range reconfig.Add {
 			next.Members[id] = Admitted
 		}

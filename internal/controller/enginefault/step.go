@@ -344,6 +344,15 @@ func (fsm *controller) start(ctx context.Context, next *Record, group *workload.
 	}
 	obs := fsm.eng.Observe(ctx, group.Pods)
 	fsm.group, fsm.obs = group, obs
+	// A poll that admits no one closes every port, so the record keeps what the annotations showed.
+	for index := range obs.Members {
+		if member := &obs.Members[index]; unrouted(group, member) {
+			if next.Members == nil {
+				next.Members = map[engine.MemberID]MemberState{}
+			}
+			next.Members[member.ID()] = Excluded
+		}
+	}
 	for index := range group.Pods {
 		pod := &group.Pods[index]
 		hasMember := slices.ContainsFunc(obs.Members, func(member engine.Member) bool { return member.Pod.UID == pod.UID })
@@ -354,9 +363,13 @@ func (fsm *controller) start(ctx context.Context, next *Record, group *workload.
 	if slices.ContainsFunc(obs.Members, func(member engine.Member) bool { return member.Unknown }) {
 		return nil
 	}
-	var reported, live []engine.MemberID
+	var reported, live, removed []engine.MemberID
 	for index := range obs.Members {
 		member := &obs.Members[index]
+		if member.Terminal && next.Members[member.ID()] == Excluded {
+			removed = append(removed, member.ID())
+			continue
+		}
 		reported = append(reported, member.ID())
 		if !member.Terminal {
 			live = append(live, member.ID())
@@ -371,8 +384,21 @@ func (fsm *controller) start(ctx context.Context, next *Record, group *workload.
 	for _, id := range reported {
 		next.Members[id] = Admitted
 	}
+	for _, id := range removed {
+		next.Members[id] = Excluded
+	}
 	enter(next, Serving, plan.Reason, now)
 	return nil
+}
+
+// unrouted tells whether an earlier leader removed the member: the group's routing annotations list admitted
+// ports, and the member's Pod does not list its port.
+func unrouted(group *workload.Group, member *engine.Member) bool {
+	routed := slices.ContainsFunc(group.Pods, func(pod workload.Pod) bool {
+		return pod.State != workload.PodTerminating && len(pod.ActivePorts) > 0
+	})
+	pod := find(group, member.Pod.UID)
+	return routed && member.Port > 0 && pod != nil && pod.ActivePortsSet && !slices.Contains(pod.ActivePorts, member.Port)
 }
 
 func (fsm *controller) comparePods(ctx context.Context, next *Record, group *workload.Group) {
