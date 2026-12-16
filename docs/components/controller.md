@@ -22,7 +22,7 @@ fields and [`Pod`](workloads/index.md#objects) facts.
 | | `Save` | before every action, and after each change | a new version, or a conflict |
 | [Workload](workloads/index.md) | `Discover` | every poll | the group's Pods as they are now |
 | | `Reset`, `ResetAll`, `Release` | when Pods must go | nothing; the next `Discover` shows the result |
-| | `SetActivePorts` | after a poll that saved the record, when a Pod's reported ports differ | nothing; the Pod's routing annotation changes |
+| | `SetActivePorts` | after a poll that saved the record, when a Pod's reported ports differ, and to close removed ports before the save that excludes them | nothing; the Pod's routing annotation changes |
 | [Engine driver](engines/index.md#driver) | `Observe` | every poll | each member, its Pod and its state |
 | | `Probe` | once, when a fault starts | whether the engine still answers |
 | | `Apply` | to send a reconfig | which members accepted it |
@@ -131,7 +131,10 @@ A `ResetAll` is owed when every saved Pod is `Removing`. Until none of them rema
 and acts on nothing else. Then no saved Pod is left, and the new Pods form a new group.
 
 While `starting`, every Pod belongs to the group being started. The controller records the Pods again on
-every poll and does not match or check members. On the first `Healthy` plan it admits every member it saw.
+every poll and does not match or check members. On the first `Healthy` plan it admits every member it saw,
+except a Terminal member whose port was missing from its Pod's [active ports](routing.md) while the group's
+Pods listed other ports: an earlier leader removed it, so it is `excluded`. A poll that admits no one closes
+every port, so the record keeps such a member `excluded` from the first poll that sees it.
 
 ### Pods and members
 
@@ -247,7 +250,7 @@ that no member got a reconfig never says `NotStarted`: the reconfig then fails, 
 | `Progress` says | Controller does |
 |---|---|
 | `Running` | waits, under the apply deadline |
-| `Succeeded` | marks removed members excluded and added members admitted, then [checks the result](#checking-the-result) |
+| `Succeeded` | closes the removed members' ports, marks them excluded and added members admitted, then [checks the result](#checking-the-result) |
 | `Failed`, scope `Joiners` | only the joiners failed: marks them rejected; the group is untouched |
 | `Failed`, scope `Group` | the group may be broken: [resets it](#resetting-the-group) |
 | `NotStarted` | resends, as above, if no acceptance was saved |
